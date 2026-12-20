@@ -1,0 +1,61 @@
+services:
+  sandbox:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.sandbox
+    image: ${CDA_SANDBOX_IMAGE:-codedebugarena-sandbox:latest}
+    profiles: ["build"]
+
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.api
+    restart: unless-stopped
+    env_file:
+      - path: ../.env
+        required: false
+    environment:
+      HOST: 0.0.0.0
+      PORT: ${PORT:-8000}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_DEMO_MODEL: ${GEMINI_DEMO_MODEL:-gemini-3.8-flash}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_DEMO_MODEL: ${GROQ_DEMO_MODEL:-openai/gpt-oss-120b}
+      CDA_SANDBOX_IMAGE: ${CDA_SANDBOX_IMAGE:-codedebugarena-sandbox:latest}
+      CDA_SANDBOX_MODE: ${CDA_SANDBOX_MODE:-docker}
+      CDA_RUNS_DIR: ${CDA_RUNS_DIR:-/tmp/cda_runs}
+      CDA_DB_PATH: ${CDA_DB_PATH:-/data/arena.db}
+      CDA_TRUST_PROXY: ${CDA_TRUST_PROXY:-1}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /tmp/cda_runs:/tmp/cda_runs
+      - cda_data:/data
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  cda_data:
+  caddy_data:
+  caddy_config:

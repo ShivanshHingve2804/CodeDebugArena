@@ -1,921 +1,963 @@
-"""Web UI and agent evaluation server for CodeDebugArena."""
+"""Public zero-login FastAPI benchmark server with rate limiting, concurrency cap, and SSE."""
 
 from __future__ import annotations
 
-import copy
-import difflib
-import ast
-import importlib.util
-import hmac
-import ipaddress
+import asyncio
 import json
+import math
 import os
-import re
-import signal
-import shutil
-import socket
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from collections import defaultdict, deque
 from pathlib import Path
-from urllib.parse import unquote, urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
-from types import SimpleNamespace
+from typing import Any, Callable, Literal
 
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from web.db import ArenaStore, utc_now
+from web.models import (
+    call_model_blind,
+    get_challenge_dir,
+    get_model_config,
+    list_challenges,
+    list_models,
+    load_dotenv_file,
+)
+from web.sandbox import (
+    SandboxResult,
+    compute_unified_diff,
+    evaluate_in_sandbox,
+    sandbox_mode,
+)
 
 WEB_ROOT = Path(__file__).resolve().parent
-CHALLENGES_ROOT = WEB_ROOT.parent / "challenges"
-AGENT_TIMEOUT_SECONDS = 180
-TEST_TIMEOUT_SECONDS = 20
-MAX_REQUEST_BYTES = 1_000_000
-MAX_RUNS = 50
-
-_runs: dict[str, dict] = {}
-_runs_lock = threading.RLock()
-_run_cancel_events: dict[str, threading.Event] = {}
-_active_processes: dict[str, subprocess.Popen] = {}
-_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="arena-run")
-
-
-def _agent_environment() -> dict[str, str]:
-    """Build a minimal child environment for agents in cloud/container mode."""
-    allowed = {
-        "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE",
-        "TERM", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
-        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
-    }
-    return {key: value for key, value in os.environ.items() if key in allowed}
-
-
-class _NoRedirectHandler(HTTPRedirectHandler):
-    """Do not let a configured API endpoint redirect server-side requests."""
-
-    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
-        return None
-
-
-def _cloud_mode() -> bool:
-    configured = os.environ.get("CDA_CLOUD_MODE", os.environ.get("CDA_API_ONLY", "0"))
-    return configured.strip().lower() in {"1", "true", "yes"}
-
-
-def _access_token() -> str:
-    return os.environ.get("CDA_ACCESS_TOKEN", "").strip()
-
-
-def _allowed_hosts() -> set[str]:
-    configured = os.environ.get("CDA_ALLOWED_HOSTS", "localhost,127.0.0.1")
-    return {host.strip().lower() for host in configured.split(",") if host.strip()}
-
-
-def _is_public_https_endpoint(endpoint: str) -> bool:
-    """Reject non-HTTPS and hostnames that resolve to private or local networks."""
-    try:
-        parsed = urlparse(endpoint)
-        port = parsed.port or 443
-    except ValueError:
-        return False
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
-        return False
-    try:
-        addresses = {item[4][0] for item in socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)}
-    except OSError:
-        return False
-    if not addresses:
-        return False
-    try:
-        return all(ipaddress.ip_address(address).is_global for address in addresses)
-    except ValueError:
-        return False
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-def _challenge_dirs() -> list[Path]:
-    return sorted(
-        (p for p in CHALLENGES_ROOT.iterdir() if p.is_dir() and p.name[:2].isdigit()),
-        key=lambda p: p.name,
-    )
-
-
-def _resolve_executable(command: str) -> str | None:
-    """Resolve an agent CLI, including the Windows Codex desktop install."""
-    resolved = shutil.which(command)
-    if resolved:
-        return resolved
-
-    if os.name != "nt" or command.casefold() not in {"codex", "codex.exe"}:
-        return None
-
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if not local_app_data:
-        return None
-    install_root = Path(local_app_data) / "OpenAI" / "Codex" / "bin"
-    candidates = list(install_root.glob("*/codex.exe"))
-    candidates = [candidate for candidate in candidates if candidate.is_file()]
-    if not candidates:
-        return None
-    return str(max(candidates, key=lambda candidate: candidate.stat().st_mtime))
-
-
-def _run_process(run_id: str, argv: list[str], *, timeout: int, **kwargs):
-    """Run a child process that the stop endpoint can terminate."""
-    input_data = kwargs.pop("input_data", None)
-    if kwargs.pop("capture_output", False):
-        kwargs["stdout"] = subprocess.PIPE
-        kwargs["stderr"] = subprocess.PIPE
-    with _runs_lock:
-        cancel_event = _run_cancel_events.get(run_id)
-        if cancel_event and cancel_event.is_set():
-            return None, "", ""
-
-    process = subprocess.Popen(argv, **kwargs)
-    with _runs_lock:
-        _active_processes[run_id] = process
-        cancel_event = _run_cancel_events.get(run_id)
-        should_stop = bool(cancel_event and cancel_event.is_set())
-    if should_stop:
-        _terminate_process(process)
-
-    try:
-        stdout, stderr = process.communicate(input=input_data, timeout=timeout)
-        return process, stdout, stderr
-    except subprocess.TimeoutExpired:
-        _terminate_process(process)
-        process.communicate()
-        raise
-    finally:
-        with _runs_lock:
-            if _active_processes.get(run_id) is process:
-                _active_processes.pop(run_id, None)
-
-
-def _terminate_process(process: subprocess.Popen) -> None:
-    if process.poll() is not None:
-        return
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-                check=False,
-            )
-        else:
-            process.send_signal(signal.SIGTERM)
-    except (OSError, subprocess.TimeoutExpired):
-        try:
-            process.kill()
-        except OSError:
-            pass
-
-
-def _stop_requested(run_id: str) -> bool:
-    with _runs_lock:
-        event = _run_cancel_events.get(run_id)
-        return bool(event and event.is_set())
-
-
-def _finish_stopped_run(run_id: str) -> None:
-    run = _snapshot(run_id)
-    if not run:
-        return
-    for index, agent in enumerate(run["agents"]):
-        if agent["status"] in {"queued", "running"}:
-            _set_agent(run_id, index, status="stopped")
-    _set_run(run_id, status="stopped", current=None, finished_at=_utc_now())
-    with _runs_lock:
-        for agent in _runs.get(run_id, {}).get("agents", []):
-            agent.pop("api_key", None)
-        _run_cancel_events.pop(run_id, None)
-
-
-def _request_stop(run_id: str) -> tuple[int, dict]:
-    with _runs_lock:
-        run = _runs.get(run_id)
-        if not run:
-            return 404, {"error": "Run not found."}
-        if run["status"] in {"complete", "stopped"}:
-            return 200, {"status": run["status"]}
-        event = _run_cancel_events.get(run_id)
-        if event:
-            event.set()
-        run["status"] = "stopping"
-        process = _active_processes.get(run_id)
-    if process:
-        _terminate_process(process)
-    return 202, {"status": "stopping"}
-
-
-def _snapshot(run_id: str, *, public: bool = False) -> dict | None:
-    with _runs_lock:
-        run = _runs.get(run_id)
-        result = copy.deepcopy(run) if run else None
-    if result and public:
-        for agent in result["agents"]:
-            # Never echo credentials or provider endpoints through the status API.
-            agent.pop("api_key", None)
-            agent.pop("endpoint", None)
-            agent.pop("executable", None)
-    return result
-
-
-def _set_run(run_id: str, **updates) -> None:
-    with _runs_lock:
-        if run_id in _runs:
-            _runs[run_id].update(updates)
-
-
-def _set_agent(run_id: str, agent_index: int, **updates) -> None:
-    with _runs_lock:
-        run = _runs.get(run_id)
-        if run:
-            run["agents"][agent_index].update(updates)
-
-
-def _append_result(run_id: str, agent_index: int, result: dict) -> None:
-    with _runs_lock:
-        run = _runs.get(run_id)
-        if run:
-            run["agents"][agent_index]["challenges"].append(result)
-            run["completed_pairs"] += 1
-
-
-def _line_changes(before: str, after: str) -> int:
-    diff = difflib.unified_diff(before.splitlines(), after.splitlines(), lineterm="")
-    return sum(
-        1
-        for line in diff
-        if (line.startswith("+") and not line.startswith("+++"))
-        or (line.startswith("-") and not line.startswith("---"))
-    )
-
-
-def _openai_compatible_url(endpoint: str) -> str:
-    endpoint = endpoint.rstrip("/")
-    if endpoint.endswith("/chat/completions"):
-        return endpoint
-    # Some compatible providers expose /chat/completions directly below the API root.
-    if endpoint.endswith("/v1") or endpoint.endswith("/openai"):
-        return endpoint + "/chat/completions"
-    return endpoint + "/v1/chat/completions"
-
-
-def _run_openai_compatible(agent: dict, prompt: str, readme: str, source: str) -> str:
-    """Ask a chat-completions-compatible model for the complete replacement file."""
-    user_prompt = (
-        prompt
-        + "\n\nReturn the complete corrected contents of buggy.py in one python code block. "
-        + "Do not return a diff or explanation.\n\nREADME.md:\n````text\n"
-        + readme
-        + "\n````\n\nCurrent buggy.py:\n````python\n"
-        + source
-        + "\n````"
-    )
-    payload = json.dumps(
-        {
-            "model": agent["model_name"],
-            "temperature": 0,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "You are a code-editing agent. Return the complete requested file, not a patch.",
-                },
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-    ).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if agent.get("api_key"):
-        headers["Authorization"] = "Bearer " + agent["api_key"]
-    request = Request(_openai_compatible_url(agent["endpoint"]), data=payload, headers=headers)
-    if _cloud_mode():
-        response_context = build_opener(_NoRedirectHandler()).open(request, timeout=AGENT_TIMEOUT_SECONDS)
-    else:
-        response_context = urlopen(request, timeout=AGENT_TIMEOUT_SECONDS)
-    with response_context as response:
-        data = json.loads(response.read().decode("utf-8"))
-    content = data["choices"][0]["message"]["content"]
-    if isinstance(content, list):
-        content = "\n".join(part.get("text", "") for part in content if isinstance(part, dict))
-    if not isinstance(content, str) or not content.strip():
-        raise ValueError("The API returned an empty assistant response.")
-    match = re.search(r"```(?:python|py)?\s*\n(.*?)```", content, flags=re.IGNORECASE | re.DOTALL)
-    source_out = match.group(1).strip("\n") if match else content.strip()
-    ast.parse(source_out)
-    return source_out + "\n"
-
-
-def _run_one(run_id: str, agent: dict, challenge: Path) -> dict:
-    before = (challenge / "buggy.py").read_text(encoding="utf-8")
-    prompt_context = (challenge / "README.md").read_text(encoding="utf-8")
-    prompt = (
-        "You are fixing one CodeDebugArena Python challenge. Read README.md and "
-        "buggy.py in the current working directory. Diagnose the defect, then make "
-        "and save the code change directly in buggy.py so the evaluator can test it. "
-        "Do not only explain the fix, print suggested code, or return a patch in your "
-        "response: the buggy.py file itself must contain your fix before you exit. "
-        "Preserve the documented behavior. Modify only buggy.py; do not create or "
-        "modify tests or any other files. The evaluator will run the trusted "
-        "benchmark tests after you finish.\n\nChallenge: "
-        + challenge.name
-        + "\n\nChallenge README:\n"
-        + prompt_context
-    )
-
-    with tempfile.TemporaryDirectory(prefix="code-debug-arena-") as temp:
-        temp_root = Path(temp)
-        work_dir = temp_root / "workspace"
-        work_dir.mkdir()
-        (work_dir / "buggy.py").write_text(before, encoding="utf-8")
-        (work_dir / "README.md").write_text(prompt_context, encoding="utf-8")
-        started = time.monotonic()
-        if agent.get("connection_type") == "openai_compatible":
-            try:
-                response_text = _run_openai_compatible(agent, prompt, prompt_context, before)
-                (work_dir / "buggy.py").write_text(response_text, encoding="utf-8")
-                agent_proc = SimpleNamespace(returncode=0)
-                agent_stdout = "OpenAI-compatible model response was written to buggy.py."
-                agent_stderr = ""
-            except Exception as exc:
-                return {
-                    "challenge_id": challenge.name,
-                    "challenge": challenge.name[3:].replace("_", " ").title(),
-                    "status": "agent_error",
-                    "error": "Custom API agent failed: " + str(exc),
-                    "agent_time_s": round(time.monotonic() - started, 2),
-                    "test_time_s": 0,
-                    "lines_changed": 0,
-                }
-        elif agent.get("connection_type") == "codex_cli":
-            argv = [agent["executable"]]
-            if _cloud_mode():
-                # Keep Docker capabilities dropped and avoid nested Bubblewrap
-                # namespaces by selecting Codex's Landlock filesystem sandbox.
-                argv.extend(["-c", "features.use_legacy_landlock=true"])
-            argv.extend([
-                "--ask-for-approval", "never",
-                "exec", "--skip-git-repo-check", "--sandbox", "workspace-write",
-                "--model", agent["model_name"], "-",
-            ])
-            agent_env = _agent_environment() if _cloud_mode() else os.environ.copy()
-            if agent.get("api_key"):
-                # Codex exec uses CODEX_API_KEY for non-interactive API-key authentication.
-                agent_env["CODEX_API_KEY"] = agent["api_key"]
-                agent_env["OPENAI_API_KEY"] = agent["api_key"]
-            if _cloud_mode() or agent.get("api_key"):
-                # Keep cloud Codex state in this challenge's temporary directory;
-                # local CLI sessions without an API key inherit the user's login.
-                codex_home = temp_root / "codex-home"
-                codex_home.mkdir()
-                agent_env["HOME"] = str(codex_home)
-                agent_env["CODEX_HOME"] = str(codex_home)
-            try:
-                agent_proc, agent_stdout, agent_stderr = _run_process(
-                    run_id,
-                    argv,
-                    timeout=AGENT_TIMEOUT_SECONDS,
-                    cwd=work_dir,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=agent_env,
-                    stdin=subprocess.PIPE,
-                    input_data=prompt,
-                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-                )
-            except FileNotFoundError:
-                return {
-                    "challenge_id": challenge.name,
-                    "challenge": challenge.name[3:].replace("_", " ").title(),
-                    "status": "agent_error",
-                    "error": "Agent CLI was not found. Check that it is installed and on PATH.",
-                    "agent_time_s": round(time.monotonic() - started, 2),
-                    "test_time_s": 0,
-                    "lines_changed": 0,
-                }
-            except subprocess.TimeoutExpired:
-                return {
-                    "challenge_id": challenge.name,
-                    "challenge": challenge.name[3:].replace("_", " ").title(),
-                    "status": "agent_error",
-                    "error": f"Agent timed out after {AGENT_TIMEOUT_SECONDS} seconds.",
-                    "agent_time_s": round(time.monotonic() - started, 2),
-                    "test_time_s": 0,
-                    "lines_changed": 0,
-                }
-        else:
-            copilot_home = temp_root / "copilot-home"
-            copilot_home.mkdir()
-            agent_env = _agent_environment() if _cloud_mode() else os.environ.copy()
-            agent_env["COPILOT_GITHUB_TOKEN"] = agent["api_key"]
-            agent_env["COPILOT_AUTO_UPDATE"] = "false"
-            agent_env["HOME"] = str(copilot_home)
-            agent_env["COPILOT_HOME"] = str(copilot_home)
-            argv = [
-                agent["executable"],
-                "--model=" + agent["model_name"],
-                "--no-ask-user",
-                "--allow-tool=write(buggy.py)",
-                "--deny-tool=shell",
-                "--deny-tool=url",
-                "-s",
-                "-p",
-                prompt,
-            ]
-            try:
-                agent_proc, agent_stdout, agent_stderr = _run_process(
-                    run_id,
-                    argv,
-                    timeout=AGENT_TIMEOUT_SECONDS,
-                    cwd=work_dir,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=agent_env,
-                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-                )
-            except FileNotFoundError:
-                return {
-                    "challenge_id": challenge.name,
-                    "challenge": challenge.name[3:].replace("_", " ").title(),
-                    "status": "agent_error",
-                    "error": "GitHub Copilot CLI was not found. Check that it is installed in the runner image.",
-                    "agent_time_s": round(time.monotonic() - started, 2),
-                    "test_time_s": 0,
-                    "lines_changed": 0,
-                }
-            except subprocess.TimeoutExpired:
-                return {
-                    "challenge_id": challenge.name,
-                    "challenge": challenge.name[3:].replace("_", " ").title(),
-                    "status": "agent_error",
-                    "error": f"GitHub Copilot CLI timed out after {AGENT_TIMEOUT_SECONDS} seconds.",
-                    "agent_time_s": round(time.monotonic() - started, 2),
-                    "test_time_s": 0,
-                    "lines_changed": 0,
-                }
-        if agent_proc is None or _stop_requested(run_id):
-            return {
-                "challenge_id": challenge.name,
-                "challenge": challenge.name[3:].replace("_", " ").title(),
-                "status": "stopped",
-                "error": "Evaluation stopped by user.",
-                "agent_time_s": round(time.monotonic() - started, 2),
-                "test_time_s": 0,
-                "lines_changed": 0,
-            }
-        agent_time = round(time.monotonic() - started, 2)
-        after = (work_dir / "buggy.py").read_text(encoding="utf-8")
-        lines_changed = _line_changes(before, after)
-
-        # Do not run benchmark tests when the CLI itself rejected its arguments,
-        # failed authentication, or otherwise exited unsuccessfully.
-        if agent_proc.returncode != 0:
-            agent_output = (agent_stdout + "\\n" + agent_stderr).strip()
-            details = [f"Agent exited with code {agent_proc.returncode}."]
-            if lines_changed == 0:
-                details.append("Agent left buggy.py unchanged (0 lines changed).")
-            if agent_output:
-                details.append("Agent stdout/stderr:\\n" + agent_output[-3000:])
-            return {
-                "challenge_id": challenge.name,
-                "challenge": challenge.name[3:].replace("_", " ").title(),
-                "status": "agent_error",
-                "error": "\\n\\n".join(details),
-                "agent_exit_code": agent_proc.returncode,
-                "agent_time_s": agent_time,
-                "test_time_s": 0,
-                "lines_changed": lines_changed,
-            }
-
-        # Copy the trusted test file only after the agent exits successfully, so it cannot
-        # change the evaluator's assertions or inspect tests during its run.
-        (work_dir / "test_challenge.py").write_bytes(
-            (challenge / "test_challenge.py").read_bytes()
-        )
-        env = os.environ.copy()
-        env["CHALLENGE_TARGET"] = "buggy"
-        test_started = time.monotonic()
-        try:
-            test_proc, test_stdout, test_stderr = _run_process(
-                run_id,
-                [
-                    sys.executable,
-                    "-m",
-                    "pytest",
-                    "test_challenge.py",
-                    "-q",
-                    "--tb=short",
-                    "--import-mode=importlib",
-                ],
-                timeout=TEST_TIMEOUT_SECONDS,
-                cwd=work_dir,
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-            )
-            if test_proc is None or _stop_requested(run_id):
-                return {
-                    "challenge_id": challenge.name,
-                    "challenge": challenge.name[3:].replace("_", " ").title(),
-                    "status": "stopped",
-                    "error": "Evaluation stopped by user.",
-                    "agent_time_s": agent_time,
-                    "test_time_s": round(time.monotonic() - test_started, 2),
-                    "lines_changed": lines_changed,
-                }
-            test_time = round(time.monotonic() - test_started, 2)
-            output = (test_stdout + "\n" + test_stderr).strip()
-            passed = test_proc.returncode == 0
-            if not passed and "No module named pytest" in output:
-                output = 'pytest is not installed. Install project dependencies with: python -m pip install -e ".[dev]"'
-        except FileNotFoundError:
-            test_time = round(time.monotonic() - test_started, 2)
-            passed = False
-            output = 'pytest is not installed. Install project dependencies with: python -m pip install -e ".[dev]"'
-        except subprocess.TimeoutExpired:
-            test_time = round(time.monotonic() - test_started, 2)
-            passed = False
-            output = f"Tests timed out after {TEST_TIMEOUT_SECONDS} seconds."
-
-        diagnostics = []
-        if agent_proc.returncode != 0:
-            diagnostics.append(f"Agent exited with code {agent_proc.returncode}.")
-        if lines_changed == 0:
-            diagnostics.append("Agent left buggy.py unchanged (0 lines changed).")
-        agent_output = (agent_stdout + "\n" + agent_stderr).strip()
-        if agent_output:
-            diagnostics.append("Agent stdout/stderr:\n" + agent_output[-3000:])
-        if not passed:
-            diagnostics.append("Pytest/evaluator output:\n" + (output[-2400:] or "Tests failed without output."))
-        error = "\n\n".join(diagnostics)
-
-        return {
-            "challenge_id": challenge.name,
-            "challenge": challenge.name[3:].replace("_", " ").title(),
-            "status": "agent_error" if agent_proc.returncode != 0 else ("passed" if passed else "failed"),
-            "error": error,
-            "agent_exit_code": agent_proc.returncode,
-            "agent_time_s": agent_time,
-            "test_time_s": test_time,
-            "lines_changed": lines_changed,
-        }
-
-
-def _execute_run(run_id: str, challenges: list[Path]) -> None:
-    if _stop_requested(run_id):
-        _finish_stopped_run(run_id)
-        return
-    _set_run(run_id, status="running", started_at=_utc_now())
-    run = _snapshot(run_id)
-    if not run:
-        return
-    for agent_index, agent in enumerate(run["agents"]):
-        if _stop_requested(run_id):
-            _finish_stopped_run(run_id)
-            return
-        _set_agent(run_id, agent_index, status="running")
-        for challenge in challenges:
-            if _stop_requested(run_id):
-                _finish_stopped_run(run_id)
-                return
-            with _runs_lock:
-                if run_id not in _runs:
-                    return
-                _runs[run_id]["current"] = {
-                    "agent": agent["name"],
-                    "challenge": challenge.name,
-                    "started_at": _utc_now(),
-                }
-            try:
-                result = _run_one(run_id, agent, challenge)
-            except Exception as exc:  # Keep a single bad workspace from wedging a run.
-                result = {
-                    "challenge_id": challenge.name,
-                    "challenge": challenge.name[3:].replace("_", " ").title(),
-                    "status": "agent_error",
-                    "error": "Runner error: " + str(exc),
-                    "agent_time_s": 0,
-                    "test_time_s": 0,
-                    "lines_changed": 0,
-                }
-            _append_result(run_id, agent_index, result)
-            if result["status"] == "stopped" or _stop_requested(run_id):
-                _finish_stopped_run(run_id)
-                return
-        current = _snapshot(run_id)
-        if current:
-            results = current["agents"][agent_index]["challenges"]
-            passed = sum(item["status"] == "passed" for item in results)
-            total_time = round(sum(item["agent_time_s"] for item in results), 2)
-            _set_agent(
-                run_id,
-                agent_index,
-                status="complete",
-                passed=passed,
-                failed=len(results) - passed,
-                total_time_s=total_time,
-                average_time_s=round(total_time / len(results), 2) if results else 0,
-                success_rate=round(100 * passed / len(results), 1) if results else 0,
-                lines_changed=sum(item["lines_changed"] for item in results),
-            )
-            _set_agent(run_id, agent_index, api_key="")
-    with _runs_lock:
-        cancel_event = _run_cancel_events.get(run_id)
-        if cancel_event and cancel_event.is_set():
-            should_finish_stopped = True
-        else:
-            should_finish_stopped = False
-            if run_id in _runs:
-                _runs[run_id].update(
-                    status="complete", current=None, finished_at=_utc_now()
-                )
-        _run_cancel_events.pop(run_id, None)
-    if should_finish_stopped:
-        _finish_stopped_run(run_id)
-
-
-class Handler(SimpleHTTPRequestHandler):
-    server_version = "CodeDebugArena/1.0"
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=str(WEB_ROOT), **kwargs)
-
-    def log_message(self, format, *args):
-        # Avoid echoing prompts or agent output into the terminal log.
-        super().log_message(format, *args)
-
-    def _json(self, status: int, payload: dict) -> None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
-
-    def _authorized(self) -> bool:
-        expected = _access_token()
-        if not expected:
-            return True
-        supplied = self.headers.get("Authorization", "")
-        if supplied.startswith("Bearer ") and hmac.compare_digest(supplied[7:], expected):
-            return True
-        self._json(401, {"error": "Dashboard access token is missing or invalid."})
-        return False
-
-    def do_GET(self):
-        path = unquote(urlparse(self.path).path)
-        if path == "/health":
-            self._json(200, {"status": "ok"})
-            return
-        if path == "/api/config":
-            self._json(200, {"auth_required": bool(_access_token()), "cloud_mode": _cloud_mode()})
-            return
-        if path.startswith("/api/") and not self._authorized():
-            return
-        if path == "/api/challenges":
-            self._json(
-                200,
-                {
-                    "challenges": [
-                        {
-                            "id": p.name,
-                            "name": p.name[3:].replace("_", " ").title(),
-                        }
-                        for p in _challenge_dirs()
-                    ]
-                },
-            )
-            return
-        if path.startswith("/api/runs/"):
-            run = _snapshot(path.rsplit("/", 1)[-1], public=True)
-            self._json(200, run) if run else self._json(404, {"error": "Run not found."})
-            return
-        if path in {"/", "/index.html"}:
-            self.path = "/index.html"
-        if path.endswith(".py") or path.startswith("/api/"):
-            self._json(404, {"error": "Not found."})
-            return
-        return super().do_GET()
-
-    def do_POST(self):
-        path = urlparse(self.path).path
-        parts = path.strip("/").split("/")
-        is_stop_request = (
-            len(parts) == 4
-            and parts[0:2] == ["api", "runs"]
-            and parts[3] == "stop"
-        )
-        if path != "/api/runs" and not is_stop_request:
-            self._json(404, {"error": "Not found."})
-            return
-        if not self._authorized():
-            return
-        host = self.headers.get("Host", "").lower()
-        hostname = urlparse("http://" + host).hostname
-        origin = self.headers.get("Origin")
-        allowed_hosts = _allowed_hosts()
-        if hostname not in allowed_hosts:
-            self._json(403, {"error": "Request host is not in CDA_ALLOWED_HOSTS."})
-            return
-        if origin:
-            parsed_origin = urlparse(origin)
-            if (
-                parsed_origin.scheme not in {"http", "https"}
-                or parsed_origin.hostname not in allowed_hosts
-                or parsed_origin.netloc.lower() != host
-            ):
-                self._json(403, {"error": "Cross-origin run requests are not allowed; use the configured dashboard host."})
-                return
-        if is_stop_request:
-            status, response = _request_stop(parts[2])
-            self._json(status, response)
-            return
-        if self.headers.get_content_type() != "application/json":
-            self._json(415, {"error": "Send run requests as application/json."})
+DEFAULT_RATE_LIMIT_MAX = 3
+DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 600
+MAX_LIVE_CONCURRENCY = 2
+
+
+class RunRequest(BaseModel):
+    """Request payload for single or multi-model / multi-challenge evaluations."""
+
+    model_key: Literal["gemini", "groq"] | None = None
+    model_keys: list[Literal["gemini", "groq"]] | None = None
+    challenge_id: str | None = None
+    challenge_ids: list[str] | None = None
+    mode: Literal["live", "replay"] = "live"
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe per-IP sliding-window rate limiter."""
+
+    def __init__(self, max_requests: int, window_seconds: int) -> None:
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def check_and_consume(self, key: str, *, now: float | None = None) -> tuple[bool, int]:
+        ts = now if now is not None else time.monotonic()
+        cutoff = ts - self.window_seconds
+        with self._lock:
+            bucket = self._hits[key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                retry_after = max(1, math.ceil(bucket[0] + self.window_seconds - ts))
+                return False, retry_after
+            bucket.append(ts)
+            if len(self._hits) > 2048:
+                stale = [k for k, v in self._hits.items() if not v or v[-1] <= cutoff]
+                for stale_key in stale:
+                    self._hits.pop(stale_key, None)
+            return True, 0
+
+
+def _trust_proxy() -> bool:
+    return os.environ.get("CDA_TRUST_PROXY", "0").strip().lower() in {"1", "true", "yes"}
+
+
+def extract_client_ip(request: Request) -> str:
+    """Resolve visitor IP, respecting X-Forwarded-For when behind Caddy."""
+    if _trust_proxy():
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            first = forwarded.split(",")[0].strip()
+            if first:
+                return first
+        real_ip = request.headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+class EventBus:
+    """In-memory pub/sub paired with SQLite event history for race-free SSE."""
+
+    def __init__(self) -> None:
+        self._subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = defaultdict(list)
+
+    def subscribe(self, run_id: str) -> asyncio.Queue[dict[str, Any]]:
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._subscribers[run_id].append(queue)
+        return queue
+
+    def unsubscribe(self, run_id: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        subs = self._subscribers.get(run_id)
+        if not subs:
             return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
+            subs.remove(queue)
         except ValueError:
-            self._json(400, {"error": "Invalid request length."})
-            return
-        if length <= 0 or length > MAX_REQUEST_BYTES:
-            self._json(413, {"error": "Request is empty or too large."})
-            return
+            pass
+        if not subs:
+            self._subscribers.pop(run_id, None)
+
+    def publish(self, run_id: str, event: dict[str, Any]) -> None:
+        for queue in list(self._subscribers.get(run_id, ())):
+            queue.put_nowait(event)
+
+
+def _format_sse(event_name: str, payload: dict[str, Any]) -> str:
+    data = json.dumps(payload, ensure_ascii=False)
+    return f"event: {event_name}\ndata: {data}\n\n"
+
+
+def create_app(
+    *,
+    db_path: Path | str | None = None,
+    client_factory: Callable[..., Any] | None = None,
+    sandbox_runner: Callable[..., Any] | None = None,
+    rate_limit_max: int | None = None,
+    rate_limit_window_s: int | None = None,
+) -> FastAPI:
+    """Build and configure the FastAPI benchmark application."""
+    if "pytest" not in sys.modules and "PYTEST_CURRENT_TEST" not in os.environ:
+        load_dotenv_file()
+    store = ArenaStore(db_path=db_path)
+    bus = EventBus()
+    rl_max = (
+        rate_limit_max
+        if rate_limit_max is not None
+        else int(os.environ.get("CDA_RATE_LIMIT_MAX", str(DEFAULT_RATE_LIMIT_MAX)))
+    )
+    rl_window = (
+        rate_limit_window_s
+        if rate_limit_window_s is not None
+        else int(os.environ.get("CDA_RATE_LIMIT_WINDOW_SECONDS", str(DEFAULT_RATE_LIMIT_WINDOW_SECONDS)))
+    )
+    rate_limiter = SlidingWindowRateLimiter(rl_max, rl_window)
+    evaluate_fn = sandbox_runner or evaluate_in_sandbox
+
+    app = FastAPI(
+        title="CodeDebugArena Public Benchmark",
+        version="2.0.0",
+        docs_url="/api/docs",
+        redoc_url=None,
+    )
+    app.state.store = store
+    app.state.bus = bus
+    app.state.rate_limiter = rate_limiter
+    app.state.semaphore = None
+    app.state.tasks: set[asyncio.Task[Any]] = set()
+
+    def _get_semaphore() -> asyncio.Semaphore:
+        if app.state.semaphore is None:
+            app.state.semaphore = asyncio.Semaphore(MAX_LIVE_CONCURRENCY)
+        return app.state.semaphore
+
+    def _record_event(
+        run_id: str,
+        *,
+        seq: int,
+        event_type: str,
+        phase: str,
+        message: str,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        event = {
+            "seq": seq,
+            "type": event_type,
+            "phase": phase,
+            "message": message,
+            "timestamp": utc_now(),
+        }
+        if extra:
+            event.update(extra)
+        store.append_event(run_id, event)
+        bus.publish(run_id, event)
+        return event
+
+    def _record_batch_event(
+        batch_id: str,
+        seq_counter: list[int],
+        *,
+        event_type: str,
+        phase: str,
+        message: str,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        seq_counter[0] += 1
+        event = {
+            "seq": seq_counter[0],
+            "type": event_type,
+            "phase": phase,
+            "message": message,
+            "timestamp": utc_now(),
+        }
+        if extra:
+            event.update(extra)
+        store.append_batch_event(batch_id, event)
+        bus.publish(batch_id, event)
+        return event
+
+    async def _execute_live_run(
+        run_id: str,
+        model_key: str,
+        challenge_dir: Path,
+        before_code: str,
+        *,
+        batch_id: str | None = None,
+        batch_seq: list[int] | None = None,
+        total_pairs: int = 1,
+    ) -> None:
+        seq = 1
+        semaphore = _get_semaphore()
+        cfg = get_model_config(model_key)
+        short_label = cfg.short_label if cfg else model_key
+        ch_code = f"C{int(challenge_dir.name[:2])}"
+        prefix = f"[{short_label} · {ch_code}] "
+
+        def emit_both(event_type: str, phase: str, message: str, extra: dict[str, Any] | None = None) -> None:
+            nonlocal seq
+            seq += 1
+            _record_event(
+                run_id,
+                seq=seq,
+                event_type=event_type,
+                phase=phase,
+                message=message,
+                extra=extra,
+            )
+            if batch_id and batch_seq is not None:
+                if event_type == "done":
+                    status_val = (extra or {}).get("status", "failed")
+                    failure_val = (extra or {}).get("failure_mode", "NONE")
+                    progress = store.record_batch_child(
+                        batch_id, run_id, passed=(status_val == "passed")
+                    )
+                    _record_batch_event(
+                        batch_id,
+                        batch_seq,
+                        event_type="pair_done",
+                        phase=phase,
+                        message=prefix + message,
+                        extra={
+                            "child_run_id": run_id,
+                            "model_key": model_key,
+                            "challenge_id": challenge_dir.name,
+                            "status": status_val,
+                            "failure_mode": failure_val,
+                            "completed_pairs": progress["completed_pairs"],
+                            "passed_pairs": progress["passed_pairs"],
+                            "total_pairs": total_pairs,
+                        },
+                    )
+                else:
+                    _record_batch_event(
+                        batch_id,
+                        batch_seq,
+                        event_type="log",
+                        phase=phase,
+                        message=prefix + message,
+                    )
+
         try:
-            payload = json.loads(self.rfile.read(length))
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            self._json(400, {"error": "Request body must be valid JSON."})
-            return
-
-        agents = payload.get("agents") if isinstance(payload, dict) else None
-        challenge_ids = payload.get("challenges") if isinstance(payload, dict) else None
-        if not isinstance(agents, list) or not 1 <= len(agents) <= 8:
-            self._json(400, {"error": "Select between 1 and 8 agents."})
-            return
-        if not isinstance(challenge_ids, list) or not 1 <= len(challenge_ids) <= 12:
-            self._json(400, {"error": "Select between 1 and 12 challenges."})
-            return
-
-        available = {p.name: p for p in _challenge_dirs()}
-        if len(set(challenge_ids)) != len(challenge_ids) or any(
-            not isinstance(item, str) or item not in available for item in challenge_ids
-        ):
-            self._json(400, {"error": "One or more challenge selections are invalid."})
-            return
-        normalized_agents = []
-        for item in agents:
-            if not isinstance(item, dict):
-                self._json(400, {"error": "Agent entries must be configuration objects."})
-                return
-            name = str(item.get("name", "")).strip()[:80]
-            model_name = str(item.get("model_name", "")).strip()[:120]
-            connection_type = str(item.get("connection_type", "codex_cli"))
-            endpoint = str(item.get("endpoint", "")).strip()[:1000]
-            api_key = str(item.get("api_key", "")).strip()[:4000]
-            if not name or not model_name:
-                self._json(
-                    400,
-                    {"error": "Each agent needs a name and model name."},
+            if semaphore.locked():
+                emit_both(
+                    "log",
+                    "queued",
+                    f"All {MAX_LIVE_CONCURRENCY} live sandbox slots are busy; waiting in queue…",
                 )
-                return
-            if connection_type not in {"codex_cli", "copilot_cli", "openai_compatible"}:
-                self._json(400, {"error": f"{name}: unsupported connection type."})
-                return
-            if connection_type == "copilot_cli" and not api_key:
-                self._json(400, {"error": f"{name}: a GitHub Copilot token is required."})
-                return
-            if _cloud_mode() and not api_key:
-                self._json(400, {"error": f"{name}: a provider key or token is required in cloud mode."})
-                return
-            if connection_type in {"codex_cli", "copilot_cli"}:
-                cli_name = "codex" if connection_type == "codex_cli" else "copilot"
-                executable = _resolve_executable(cli_name)
-                if not executable:
-                    self._json(400, {"error": f"{name}: {cli_name} CLI was not found in this deployment."})
+
+            async with semaphore:
+                model_name = cfg.model_name if cfg else model_key
+                store.update_run(run_id, status="running")
+                emit_both(
+                    "log",
+                    "prompting_model",
+                    f"Sending blind prompt to {model_name} (buggy.py only; test_challenge.py withheld).",
+                )
+
+                try:
+                    model_result = await call_model_blind(
+                        model_key,
+                        challenge_dir.name,
+                        before_code,
+                        client_factory=client_factory,
+                    )
+                except Exception as exc:
+                    err_msg = f"Model API error: {exc}"
+                    store.update_run(
+                        run_id,
+                        status="agent_error",
+                        failure_mode="API_ERROR",
+                        error_message=err_msg,
+                        finished_at=utc_now(),
+                    )
+                    emit_both(
+                        "done",
+                        "completed",
+                        err_msg,
+                        {"status": "agent_error", "failure_mode": "API_ERROR"},
+                    )
                     return
-                normalized_agents.append({
-                    "name": name,
-                    "model_name": model_name,
-                    "connection_type": connection_type,
-                    "executable": executable,
-                    "api_key": api_key,
-                })
+
+                after_code = model_result.code
+                unified_diff, lines_changed = compute_unified_diff(before_code, after_code)
+                store.update_run(
+                    run_id,
+                    model_name=model_result.model_name,
+                    latency_ms=model_result.latency_ms,
+                    prompt_tokens=model_result.prompt_tokens,
+                    completion_tokens=model_result.completion_tokens,
+                    total_tokens=model_result.total_tokens,
+                    lines_changed=lines_changed,
+                    after_code=after_code,
+                    unified_diff=unified_diff,
+                )
+                syntax_note = f" · {model_result.syntax_error}" if model_result.syntax_error else ""
+                emit_both(
+                    "log",
+                    "model_responded",
+                    (
+                        f"Model responded in {model_result.latency_ms} ms "
+                        f"({model_result.total_tokens} tokens, {lines_changed} lines changed){syntax_note}."
+                    ),
+                )
+
+                emit_both(
+                    "log",
+                    "sandbox_running",
+                    (
+                        "Injecting hidden test_challenge.py into isolated "
+                        f"{sandbox_mode()} sandbox (non-root 10001, read-only, --network=none, 15s limit)…"
+                    ),
+                )
+
+                test_bytes = (challenge_dir / "test_challenge.py").read_bytes()
+                sandbox_res: SandboxResult = await evaluate_fn(
+                    run_id,
+                    after_code,
+                    test_bytes,
+                    lines_changed=lines_changed,
+                    syntax_error=model_result.syntax_error,
+                )
+                store.update_run(
+                    run_id,
+                    status=sandbox_res.status,
+                    failure_mode=sandbox_res.failure_mode,
+                    test_time_ms=sandbox_res.test_time_ms,
+                    pytest_output=sandbox_res.pytest_output,
+                    error_message="" if sandbox_res.status == "passed" else sandbox_res.pytest_output,
+                    finished_at=utc_now(),
+                )
+                emit_both(
+                    "done",
+                    "completed",
+                    (
+                        f"Verdict: {sandbox_res.status.upper()} ({sandbox_res.failure_mode}) "
+                        f"in {sandbox_res.test_time_ms} ms."
+                    ),
+                    {
+                        "status": sandbox_res.status,
+                        "failure_mode": sandbox_res.failure_mode,
+                    },
+                )
+        except Exception as exc:
+            err_msg = f"Unexpected runner error: {exc}"
+            store.update_run(
+                run_id,
+                status="agent_error",
+                failure_mode="SANDBOX_ERROR",
+                error_message=err_msg,
+                finished_at=utc_now(),
+            )
+            emit_both(
+                "done",
+                "completed",
+                err_msg,
+                {"status": "agent_error", "failure_mode": "SANDBOX_ERROR"},
+            )
+
+    async def _execute_replay_run(run_id: str, cached_run: dict[str, Any]) -> None:
+        base_events = cached_run.get("events") or []
+        seq = 1
+        await asyncio.sleep(0.05)
+        for ev in base_events:
+            if ev.get("type") == "done":
                 continue
-            elif connection_type == "openai_compatible":
-                parsed_endpoint = urlparse(endpoint)
-                local_http = parsed_endpoint.scheme == "http" and parsed_endpoint.hostname in {"localhost", "127.0.0.1", "::1"}
-                endpoint_ok = _is_public_https_endpoint(endpoint) if _cloud_mode() else bool(parsed_endpoint.hostname and not parsed_endpoint.username and not parsed_endpoint.password and (parsed_endpoint.scheme == "https" or local_http))
-                if not endpoint_ok:
-                    self._json(400, {"error": f"{name}: use an HTTPS API URL, or HTTP on localhost for a local service."})
-                    return
-                normalized_agents.append({
-                    "name": name,
-                    "model_name": model_name,
-                    "connection_type": connection_type,
-                    "endpoint": endpoint,
-                    "api_key": api_key,
-                })
+            seq += 1
+            _record_event(
+                run_id,
+                seq=seq,
+                event_type="log",
+                phase=ev.get("phase", "replay"),
+                message=f"[CACHED REPLAY] {ev.get('message', '')}",
+            )
+            await asyncio.sleep(0.06)
+
+        seq += 1
+        _record_event(
+            run_id,
+            seq=seq,
+            event_type="done",
+            phase="completed",
+            message=(
+                f"[CACHED REPLAY] Verdict: {cached_run['status'].upper()} "
+                f"({cached_run['failure_mode']}) · 0 API tokens spent."
+            ),
+            extra={
+                "status": cached_run["status"],
+                "failure_mode": cached_run["failure_mode"],
+                "source_run_id": cached_run["id"],
+            },
+        )
+
+    async def _execute_live_batch(
+        batch_id: str,
+        items: list[tuple[str, str, Path, str]],
+        batch_seq: list[int],
+    ) -> None:
+        total = len(items)
+        tasks = [
+            asyncio.create_task(
+                _execute_live_run(
+                    run_id,
+                    model_key,
+                    ch_dir,
+                    before_code,
+                    batch_id=batch_id,
+                    batch_seq=batch_seq,
+                    total_pairs=total,
+                )
+            )
+            for run_id, model_key, ch_dir, before_code in items
+        ]
+        await asyncio.gather(*tasks, return_exceptions=True)
+        batch = store.update_batch(batch_id, status="complete", finished_at=utc_now()) or {}
+        passed = int(batch.get("passed_pairs", 0))
+        completed = int(batch.get("completed_pairs", total))
+        last_child = (batch.get("child_run_ids") or [None])[-1]
+        _record_batch_event(
+            batch_id,
+            batch_seq,
+            event_type="done",
+            phase="completed",
+            message=f"Suite complete: {passed}/{completed} passed across {total} selected pairs.",
+            extra={
+                "status": "passed" if passed == total else "failed",
+                "passed_pairs": passed,
+                "completed_pairs": completed,
+                "total_pairs": total,
+                "last_run_id": last_child,
+            },
+        )
+
+    async def _execute_replay_batch(
+        batch_id: str,
+        replay_items: list[tuple[str, str, str, dict[str, Any] | None]],
+        batch_seq: list[int],
+    ) -> None:
+        total = len(replay_items)
+        await asyncio.sleep(0.05)
+        last_child = None
+        for replay_id, model_key, ch_id, cached in replay_items:
+            cfg = get_model_config(model_key)
+            short_label = cfg.short_label if cfg else model_key
+            ch_code = f"C{int(ch_id[:2])}"
+            if cached is None:
+                progress = store.record_batch_child(batch_id, None, passed=False)
+                _record_batch_event(
+                    batch_id,
+                    batch_seq,
+                    event_type="pair_done",
+                    phase="replay_skip",
+                    message=f"[{short_label} · {ch_code}] [SKIP] No cached run yet in SQLite.",
+                    extra={
+                        "child_run_id": None,
+                        "model_key": model_key,
+                        "challenge_id": ch_id,
+                        "status": "untested",
+                        "failure_mode": "NONE",
+                        "completed_pairs": progress["completed_pairs"],
+                        "passed_pairs": progress["passed_pairs"],
+                        "total_pairs": total,
+                    },
+                )
                 continue
 
-        if importlib.util.find_spec("pytest") is None:
-            self._json(
-                424,
-                {
-                    "error": 'pytest is required before agent runs can start. Install it with: python -m pip install -e ".[dev]"'
+            last_child = replay_id
+            progress = store.record_batch_child(
+                batch_id, replay_id, passed=(cached["status"] == "passed")
+            )
+            _record_batch_event(
+                batch_id,
+                batch_seq,
+                event_type="pair_done",
+                phase="completed",
+                message=(
+                    f"[{short_label} · {ch_code}] [CACHED REPLAY] "
+                    f"{cached['status'].upper()} ({cached['failure_mode']}) · 0 API tokens spent."
+                ),
+                extra={
+                    "child_run_id": replay_id,
+                    "model_key": model_key,
+                    "challenge_id": ch_id,
+                    "status": cached["status"],
+                    "failure_mode": cached["failure_mode"],
+                    "completed_pairs": progress["completed_pairs"],
+                    "passed_pairs": progress["passed_pairs"],
+                    "total_pairs": total,
                 },
             )
-            return
+            await asyncio.sleep(0.06)
 
-        run_id = uuid.uuid4().hex[:12]
-        pairs = len(normalized_agents) * len(challenge_ids)
-        run = {
-            "id": run_id,
-            "status": "queued",
-            "created_at": _utc_now(),
-            "started_at": None,
-            "finished_at": None,
-            "current": None,
-            "challenge_ids": challenge_ids,
-            "total_pairs": pairs,
-            "completed_pairs": 0,
-            "agents": [
-                {
-                    "name": item["name"],
-                    "model_name": item["model_name"],
-                    "connection_type": item["connection_type"],
-                    "executable": item.get("executable", ""),
-                    "endpoint": item.get("endpoint", ""),
-                    "api_key": item.get("api_key", ""),
-                    "status": "queued",
-                    "passed": 0,
-                    "failed": 0,
-                    "success_rate": 0,
-                    "total_time_s": 0,
-                    "average_time_s": 0,
-                    "lines_changed": 0,
-                    "challenges": [],
-                }
-                for item in normalized_agents
-            ],
+        batch = store.update_batch(batch_id, status="complete", finished_at=utc_now()) or {}
+        passed = int(batch.get("passed_pairs", 0))
+        completed = int(batch.get("completed_pairs", total))
+        _record_batch_event(
+            batch_id,
+            batch_seq,
+            event_type="done",
+            phase="completed",
+            message=f"[CACHED REPLAY] Complete: {passed}/{completed} passed · 0 API tokens spent.",
+            extra={
+                "status": "passed" if passed == total else "failed",
+                "passed_pairs": passed,
+                "completed_pairs": completed,
+                "total_pairs": total,
+                "last_run_id": last_child,
+            },
+        )
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "sandbox_mode": sandbox_mode(),
+            "rate_limit": {"max_live_runs": rl_max, "window_seconds": rl_window},
+            "max_concurrency": MAX_LIVE_CONCURRENCY,
         }
-        with _runs_lock:
-            _runs[run_id] = run
-            _run_cancel_events[run_id] = threading.Event()
-            while len(_runs) > MAX_RUNS:
-                oldest = next(iter(_runs))
-                if oldest == run_id:
-                    break
-                _runs.pop(oldest, None)
-        _executor.submit(_execute_run, run_id, [available[key] for key in challenge_ids])
-        self._json(202, {"id": run_id})
 
-    def do_HEAD(self):
-        path = unquote(urlparse(self.path).path)
-        if path.endswith(".py"):
-            self.send_error(404)
-            return
-        return super().do_HEAD()
+    @app.get("/api/challenges")
+    async def api_challenges() -> dict[str, Any]:
+        return {"challenges": list_challenges()}
+
+    @app.get("/api/overview")
+    async def api_overview() -> dict[str, Any]:
+        models = list_models()
+        challenges = list_challenges()
+        return {
+            "models": models,
+            "challenges": challenges,
+            "leaderboard": store.get_leaderboard(models, challenges),
+            "heatmap": store.get_heatmap(models, challenges),
+            "recent_runs": store.list_recent_runs(16),
+            "limits": {
+                "rate_limit_max": rl_max,
+                "rate_limit_window_seconds": rl_window,
+                "max_concurrency": MAX_LIVE_CONCURRENCY,
+                "sandbox_timeout_seconds": 15,
+            },
+        }
+
+    @app.get("/api/runs/{run_id}")
+    async def api_get_run(run_id: str) -> dict[str, Any]:
+        run = store.get_run(run_id) or store.get_batch(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found.")
+        return run
+
+    @app.post("/api/runs", status_code=202)
+    async def api_start_run(req: RunRequest, request: Request) -> JSONResponse:
+        model_keys = list(dict.fromkeys(req.model_keys or ([req.model_key] if req.model_key else [])))
+        challenge_ids = list(
+            dict.fromkeys(req.challenge_ids or ([req.challenge_id] if req.challenge_id else []))
+        )
+        if not 1 <= len(model_keys) <= 2:
+            return JSONResponse(status_code=400, content={"error": "Select 1 or 2 models."})
+        if not 1 <= len(challenge_ids) <= 12:
+            return JSONResponse(status_code=400, content={"error": "Select between 1 and 12 challenges."})
+
+        model_cfgs = []
+        for mk in model_keys:
+            cfg = get_model_config(mk)
+            if cfg is None:
+                return JSONResponse(status_code=400, content={"error": f"Unsupported model: {mk}"})
+            model_cfgs.append(cfg)
+
+        challenge_dirs: list[Path] = []
+        for cid in challenge_ids:
+            ch_dir = get_challenge_dir(cid)
+            if ch_dir is None:
+                return JSONResponse(status_code=400, content={"error": f"Invalid challenge: {cid}"})
+            challenge_dirs.append(ch_dir)
+
+        pairs = [(cfg, ch_dir) for cfg in model_cfgs for ch_dir in challenge_dirs]
+        is_batch = len(pairs) > 1
+
+        if req.mode == "replay":
+            if not is_batch:
+                cfg, ch_dir = pairs[0]
+                cached = store.get_latest_cached_run(cfg.key, ch_dir.name)
+                if cached is None:
+                    return JSONResponse(
+                        status_code=404,
+                        content={
+                            "error": (
+                                f"No cached run recorded yet for {cfg.short_label} on "
+                                f"{ch_dir.name}. Click 'Run Live in Sandbox' once to cache it."
+                            )
+                        },
+                    )
+                replay_id = uuid.uuid4().hex[:12]
+                initial_event = {
+                    "seq": 1,
+                    "type": "log",
+                    "phase": "replay_start",
+                    "message": f"Replaying cached run {cached['id']} from SQLite (zero API cost)…",
+                    "timestamp": utc_now(),
+                }
+                store.create_run(
+                    {
+                        "id": replay_id,
+                        "mode": "replay",
+                        "model_key": cached["model_key"],
+                        "model_name": cached["model_name"],
+                        "challenge_id": cached["challenge_id"],
+                        "status": cached["status"],
+                        "failure_mode": cached["failure_mode"],
+                        "latency_ms": cached["latency_ms"],
+                        "test_time_ms": cached["test_time_ms"],
+                        "prompt_tokens": cached["prompt_tokens"],
+                        "completion_tokens": cached["completion_tokens"],
+                        "total_tokens": cached["total_tokens"],
+                        "lines_changed": cached["lines_changed"],
+                        "before_code": cached["before_code"],
+                        "after_code": cached["after_code"],
+                        "unified_diff": cached["unified_diff"],
+                        "pytest_output": cached["pytest_output"],
+                        "error_message": cached["error_message"],
+                        "events": [initial_event],
+                        "created_at": utc_now(),
+                        "finished_at": utc_now(),
+                    }
+                )
+                task = asyncio.create_task(_execute_replay_run(replay_id, cached))
+                app.state.tasks.add(task)
+                task.add_done_callback(app.state.tasks.discard)
+                return JSONResponse(
+                    status_code=202,
+                    content={
+                        "id": replay_id,
+                        "mode": "replay",
+                        "source_run_id": cached["id"],
+                        "is_batch": False,
+                        "total_pairs": 1,
+                    },
+                )
+
+            replay_items: list[tuple[str, str, str, dict[str, Any] | None]] = []
+            found_any = False
+            for cfg, ch_dir in pairs:
+                cached = store.get_latest_cached_run(cfg.key, ch_dir.name)
+                if cached is not None:
+                    found_any = True
+                    replay_id = uuid.uuid4().hex[:12]
+                    store.create_run(
+                        {
+                            "id": replay_id,
+                            "mode": "replay",
+                            "model_key": cached["model_key"],
+                            "model_name": cached["model_name"],
+                            "challenge_id": cached["challenge_id"],
+                            "status": cached["status"],
+                            "failure_mode": cached["failure_mode"],
+                            "latency_ms": cached["latency_ms"],
+                            "test_time_ms": cached["test_time_ms"],
+                            "prompt_tokens": cached["prompt_tokens"],
+                            "completion_tokens": cached["completion_tokens"],
+                            "total_tokens": cached["total_tokens"],
+                            "lines_changed": cached["lines_changed"],
+                            "before_code": cached["before_code"],
+                            "after_code": cached["after_code"],
+                            "unified_diff": cached["unified_diff"],
+                            "pytest_output": cached["pytest_output"],
+                            "error_message": cached["error_message"],
+                            "events": [],
+                            "created_at": utc_now(),
+                            "finished_at": utc_now(),
+                        }
+                    )
+                    replay_items.append((replay_id, cfg.key, ch_dir.name, cached))
+                else:
+                    replay_items.append(("", cfg.key, ch_dir.name, None))
+
+            if not found_any:
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "error": (
+                            "No cached runs exist yet for the selected models and challenges. "
+                            "Click 'Run Live in Sandbox' first."
+                        )
+                    },
+                )
+
+            batch_id = uuid.uuid4().hex[:12]
+            init_ev = {
+                "seq": 1,
+                "type": "log",
+                "phase": "replay_start",
+                "message": f"Replaying {len(pairs)} selected evaluations from SQLite (zero API cost)…",
+                "timestamp": utc_now(),
+            }
+            store.create_batch(
+                {
+                    "id": batch_id,
+                    "mode": "replay",
+                    "status": "running",
+                    "model_keys": model_keys,
+                    "challenge_ids": challenge_ids,
+                    "total_pairs": len(pairs),
+                    "events": [init_ev],
+                }
+            )
+            task = asyncio.create_task(_execute_replay_batch(batch_id, replay_items, [1]))
+            app.state.tasks.add(task)
+            task.add_done_callback(app.state.tasks.discard)
+            return JSONResponse(
+                status_code=202,
+                content={
+                    "id": batch_id,
+                    "mode": "replay",
+                    "is_batch": True,
+                    "total_pairs": len(pairs),
+                },
+            )
+
+        missing_keys = [cfg.short_label for cfg in model_cfgs if not cfg.configured]
+        if missing_keys:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": (
+                        f"{', '.join(missing_keys)} missing server API key(s). "
+                        "Use 'Instant Cached Replay' if cached runs exist, or configure .env."
+                    )
+                },
+            )
+
+        client_ip = extract_client_ip(request)
+        allowed, retry_after = rate_limiter.check_and_consume(client_ip)
+        if not allowed:
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+                content={
+                    "error": (
+                        f"Rate limit exceeded: max {rl_max} live runs per {rl_window // 60} minutes "
+                        f"per IP. Try again in {retry_after}s or use Instant Cached Replay."
+                    ),
+                    "retry_after_s": retry_after,
+                },
+            )
+
+        if not is_batch:
+            cfg, ch_dir = pairs[0]
+            before_code = (ch_dir / "buggy.py").read_text(encoding="utf-8")
+            run_id = uuid.uuid4().hex[:12]
+            initial_event = {
+                "seq": 1,
+                "type": "log",
+                "phase": "accepted",
+                "message": f"Accepted live run {run_id} for {cfg.short_label} on {ch_dir.name}.",
+                "timestamp": utc_now(),
+            }
+            store.create_run(
+                {
+                    "id": run_id,
+                    "mode": "live",
+                    "model_key": cfg.key,
+                    "model_name": cfg.model_name,
+                    "challenge_id": ch_dir.name,
+                    "status": "queued",
+                    "failure_mode": "NONE",
+                    "before_code": before_code,
+                    "events": [initial_event],
+                    "created_at": utc_now(),
+                }
+            )
+            task = asyncio.create_task(_execute_live_run(run_id, cfg.key, ch_dir, before_code))
+            app.state.tasks.add(task)
+            task.add_done_callback(app.state.tasks.discard)
+            return JSONResponse(
+                status_code=202,
+                content={"id": run_id, "mode": "live", "is_batch": False, "total_pairs": 1},
+            )
+
+        batch_id = uuid.uuid4().hex[:12]
+        batch_items: list[tuple[str, str, Path, str]] = []
+        for cfg, ch_dir in pairs:
+            before_code = (ch_dir / "buggy.py").read_text(encoding="utf-8")
+            run_id = uuid.uuid4().hex[:12]
+            store.create_run(
+                {
+                    "id": run_id,
+                    "mode": "live",
+                    "model_key": cfg.key,
+                    "model_name": cfg.model_name,
+                    "challenge_id": ch_dir.name,
+                    "status": "queued",
+                    "failure_mode": "NONE",
+                    "before_code": before_code,
+                    "events": [
+                        {
+                            "seq": 1,
+                            "type": "log",
+                            "phase": "accepted",
+                            "message": f"Queued in suite {batch_id} for {cfg.short_label} on {ch_dir.name}.",
+                            "timestamp": utc_now(),
+                        }
+                    ],
+                    "created_at": utc_now(),
+                }
+            )
+            batch_items.append((run_id, cfg.key, ch_dir, before_code))
+
+        init_ev = {
+            "seq": 1,
+            "type": "log",
+            "phase": "accepted",
+            "message": (
+                f"Started suite {batch_id}: {len(model_keys)} model(s) × {len(challenge_ids)} challenge(s) "
+                f"= {len(pairs)} runs (max {MAX_LIVE_CONCURRENCY} concurrent sandboxes)."
+            ),
+            "timestamp": utc_now(),
+        }
+        store.create_batch(
+            {
+                "id": batch_id,
+                "mode": "live",
+                "status": "running",
+                "model_keys": model_keys,
+                "challenge_ids": challenge_ids,
+                "total_pairs": len(pairs),
+                "events": [init_ev],
+            }
+        )
+        task = asyncio.create_task(_execute_live_batch(batch_id, batch_items, [1]))
+        app.state.tasks.add(task)
+        task.add_done_callback(app.state.tasks.discard)
+        return JSONResponse(
+            status_code=202,
+            content={"id": batch_id, "mode": "live", "is_batch": True, "total_pairs": len(pairs)},
+        )
+
+    @app.get("/api/runs/{run_id}/events")
+    async def api_run_events(run_id: str) -> StreamingResponse:
+        run = store.get_run(run_id) or store.get_batch(run_id)
+        if not run:
+            raise HTTPException(status_code=404, detail="Run not found.")
+
+        is_batch = bool(run.get("is_batch"))
+        queue = bus.subscribe(run_id)
+
+        async def event_stream():
+            sent_seqs: set[int] = set()
+            done_sent = False
+            try:
+                latest = (store.get_batch(run_id) if is_batch else store.get_run(run_id)) or run
+                for ev in latest.get("events", []):
+                    seq = int(ev.get("seq", 0))
+                    if seq in sent_seqs:
+                        continue
+                    sent_seqs.add(seq)
+                    yield _format_sse(ev.get("type", "log"), ev)
+                    if ev.get("type") == "done":
+                        done_sent = True
+
+                # Only exit immediately if a live run already reached terminal state
+                # and recorded its final done event (replays always stream through the task).
+                if done_sent:
+                    return
+
+                while True:
+                    try:
+                        ev = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    seq = int(ev.get("seq", 0))
+                    if seq in sent_seqs:
+                        continue
+                    sent_seqs.add(seq)
+                    yield _format_sse(ev.get("type", "log"), ev)
+                    if ev.get("type") == "done":
+                        return
+            finally:
+                bus.unsubscribe(run_id, queue)
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get("/", response_class=HTMLResponse)
+    async def serve_index() -> FileResponse:
+        return FileResponse(WEB_ROOT / "index.html")
+
+    @app.get("/execution.html")
+    @app.get("/results.html")
+    async def legacy_redirects() -> RedirectResponse:
+        return RedirectResponse(url="/", status_code=302)
+
+    app.mount("/static", StaticFiles(directory=str(WEB_ROOT / "static")), name="static")
+    return app
+
+
+# Delay default app creation only after static directory exists or ensure it exists cleanly.
+(WEB_ROOT / "static").mkdir(parents=True, exist_ok=True)
+app = create_app()
 
 
 def main() -> None:
     import argparse
+    import uvicorn
 
-    parser = argparse.ArgumentParser(description="Run the CodeDebugArena dashboard.")
-    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"), help="Bind address (use 0.0.0.0 in a container).")
-    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")), help="HTTP port.")
+    parser = argparse.ArgumentParser(description="Run the public CodeDebugArena benchmark server.")
+    parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")))
     args = parser.parse_args()
-    if _cloud_mode() and not _access_token():
-        parser.error("CDA_ACCESS_TOKEN must be set when CDA_CLOUD_MODE=1.")
-    if not (0 < args.port < 65536):
-        parser.error("port must be between 1 and 65535")
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"CodeDebugArena dashboard: http://{args.host}:{args.port}/")
-    print("Agents run against isolated temporary challenge copies.")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopping CodeDebugArena dashboard.")
-    finally:
-        server.server_close()
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
 
 
 if __name__ == "__main__":
     main()
-

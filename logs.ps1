@@ -1,12 +1,13 @@
 $ErrorActionPreference = 'Stop'
 $envFile = Join-Path $PSScriptRoot '.env'
-$composeFile = Join-Path $PSScriptRoot 'docker-compose.yml'
+$composeFile = Join-Path $PSScriptRoot 'docker\docker-compose.public.yml'
 
-if (-not (Test-Path -LiteralPath $envFile)) {
-    throw 'No .env file found. Run .\start.ps1 to create it and start the app.'
+if (Test-Path -LiteralPath $envFile) {
+    docker compose --env-file $envFile -f $composeFile logs --tail 80 --follow
 }
-
-docker compose --env-file $envFile -f $composeFile logs --tail 80 --follow
+else {
+    docker compose -f $composeFile logs --tail 80 --follow
+}
 if ($LASTEXITCODE -ne 0) {
     throw 'Could not read the app logs. Check that Docker Desktop is running.'
 }
